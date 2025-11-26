@@ -1,0 +1,601 @@
+#common stops code
+
+import pandas as pd
+import os
+import glob
+from collections import defaultdict
+import traceback
+import shutil
+import ast
+from itertools import combinations
+
+# DWELL TIME 3 MIN
+# ARRIVALS AND DEPARTURES OF ALL ROUTES THAT HAVE COMMON STOPS
+def load_travel_times():
+    """
+    Create travel times dataframe based on the provided example
+    """
+    travel_times_data = {
+        'FromStop': [747, 3972, 3970, 3968, 747, 3972, 3970, 747, 3970],
+        'ToStop': [3972, 3970, 3968, 748, 3968, 3968, 3968, 3970, 748],
+        'Timeee': [2.20, 0.35, 1.08, 0.47, 3.63, 1.43, 1.08, 2.55, 1.30]
+    }
+    return pd.DataFrame(travel_times_data)
+
+def parse_route_details(route_details_str):
+    """
+    Parse route details string into structured data
+    """
+    routes = {}
+    route_strings = route_details_str.split('; ')
+    
+    for route_str in route_strings:
+        if ':' in route_str:
+            route_name, stops_str = route_str.split(': ')
+            route_num = route_name.split('_')[1]
+            stops = [int(stop.strip()) for stop in stops_str.split('→')]
+            routes[route_num] = {
+                'name': route_name.strip(),
+                'stops': stops
+            }
+    
+    return routes
+
+def find_common_stops_any_combination(routes):
+    """
+    Find stops that are common to ANY combination of at least 2 routes
+    """
+    if len(routes) < 2:
+        return {}
+    # Count how many routes pass through each stop
+    stop_route_count = defaultdict(list)
+    
+    for route_num, route_info in routes.items():
+        for stop in route_info['stops']:
+            stop_route_count[stop].append(route_num)
+    
+    # Find stops that appear in at least 2 routes
+    common_stops = {}
+    for stop, route_list in stop_route_count.items():
+        if len(route_list) >= 2:
+            common_stops[stop] = route_list
+    
+    # Remove start and end stops
+    start_stops = {route_info['stops'][0] for route_info in routes.values()}
+    end_stops = {route_info['stops'][-1] for route_info in routes.values()}
+    
+    meaningful_common_stops = {
+        stop: routes for stop, routes in common_stops.items() 
+        if stop not in start_stops and stop not in end_stops
+    }
+    
+    return meaningful_common_stops
+
+def calculate_travel_time_to_stop_with_dwell(route_stops, target_stop, travel_times_df, dwell_time_per_stop=3):
+    """
+    Calculate travel time from start to target stop for a given route including dwell times
+    """
+    travel_time = 0
+    found_target = False
+    stops_before_target = 0
+    
+    for i in range(len(route_stops) - 1):
+        from_stop = route_stops[i]
+        to_stop = route_stops[i + 1]
+        
+        # Count stops before target (excluding the target stop itself)
+        if from_stop != target_stop and from_stop != route_stops[0]:  # Don't count first stop
+            stops_before_target += 1
+
+        # Find travel time between these stops
+        travel_time_row = travel_times_df[
+            (travel_times_df['FromStop'] == from_stop) & 
+            (travel_times_df['ToStop'] == to_stop)
+        ]
+        
+        if not travel_time_row.empty:
+            segment_time = travel_time_row['Timeee'].values[0]
+            travel_time += segment_time
+        
+        # Check if we reached the target stop
+        if to_stop == target_stop:
+            found_target = True
+            break
+    
+    if found_target:
+        total_dwell_time = stops_before_target * dwell_time_per_stop
+        total_travel_time = travel_time + total_dwell_time
+        return total_travel_time, stops_before_target
+    else:
+        return None, 0
+
+def calculate_arrival_times(headway, travel_time_to_stop, groups_per_hour):
+    """
+    Calculate bus arrival times at stop based on number of groups per hour
+    Returns exactly 'groups_per_hour' arrival times in one hour
+    """
+    if headway <= 0 or travel_time_to_stop is None or groups_per_hour <= 0:
+        return []
+    
+    first_arrival = travel_time_to_stop
+    arrivals = []
+    
+    for i in range(groups_per_hour):
+        arrival_time = first_arrival + (i * headway)
+        if arrival_time <= 60:  
+            arrivals.append(float(round(arrival_time, 2)))
+    
+    return arrivals
+
+def calculate_departure_times(arrival_times, dwell_time=3):
+    """
+    Calculate departure times by adding dwell time to arrival times
+    """
+    if not arrival_times:
+        return []
+    
+    departures = [round(arrival + dwell_time, 2) for arrival in arrival_times]
+    return departures
+
+def parse_time_list(time_str):
+    """
+    Safely parse string representation of time list
+    """
+    try:
+        if pd.isna(time_str):
+            return []
+        if isinstance(time_str, list):
+            return time_str
+        if isinstance(time_str, str):
+            return ast.literal_eval(time_str)
+        return []
+    except:
+        return []
+
+def find_interval_overlaps(route1_arrivals, route1_departures, route2_arrivals, route2_departures):
+    """
+    Find overlapping intervals between two routes at a common stop
+    Returns count of overlaps and details of overlapping intervals
+    """
+    overlaps = []
+    overlap_count = 0
+    
+    # Parse time lists
+    r1_arr = parse_time_list(route1_arrivals)
+    r1_dep = parse_time_list(route1_departures)
+    r2_arr = parse_time_list(route2_arrivals)
+    r2_dep = parse_time_list(route2_departures)
+    
+    # Check if we have valid data
+    if not r1_arr or not r1_dep or not r2_arr or not r2_dep:
+        return 0, []
+    
+    # Ensure all lists have same length
+    min_len = min(len(r1_arr), len(r1_dep), len(r2_arr), len(r2_dep))
+    r1_arr = r1_arr[:min_len]
+    r1_dep = r1_dep[:min_len]
+    r2_arr = r2_arr[:min_len]
+    r2_dep = r2_dep[:min_len]
+    
+    # Check for overlapping intervals
+    for i in range(len(r1_arr)):
+        r1_start = r1_arr[i]
+        r1_end = r1_dep[i]
+        
+        for j in range(len(r2_arr)):
+            r2_start = r2_arr[j]
+            r2_end = r2_dep[j]
+            
+            # Check if intervals overlap
+            if (r1_start <= r2_end and r1_end >= r2_start):
+                overlap_count += 1
+                overlaps.append({
+                    'route1_interval': (r1_start, r1_end),
+                    'route2_interval': (r2_start, r2_end),
+                    'overlap_start': max(r1_start, r2_start),
+                    'overlap_end': min(r1_end, r2_end)
+                })
+    
+    return overlap_count, overlaps
+
+def analyze_all_routes_overlaps(row, common_stop, routes_involved):
+    """
+    Analyze overlaps between ALL route combinations at a common stop
+    For 2, 3, or more routes sharing the same stop
+    Returns total overlap count and bus calculation
+    """
+    total_overlap_count = 0
+    route_buses = {}
+    
+    # Get buses per group for all routes
+    for route_num in routes_involved:
+        buses_col = f"Route_{route_num} Buses/Group"
+        if buses_col in row and not pd.isna(row[buses_col]):
+            route_buses[route_num] = row[buses_col]
+        else:
+            route_buses[route_num] = 0
+    
+    # Check overlaps between ALL route pairs
+    route_pairs = list(combinations(routes_involved, 2))
+    any_overlap = False
+    
+    for route1, route2 in route_pairs:
+        # Get arrival and departure columns for both routes
+        route1_arrivals_col = f"Route_{route1}_Stop_{common_stop}_Arrivals"
+        route1_departures_col = f"Route_{route1}_Stop_{common_stop}_Departures"
+        route2_arrivals_col = f"Route_{route2}_Stop_{common_stop}_Arrivals"
+        route2_departures_col = f"Route_{route2}_Stop_{common_stop}_Departures"
+        
+        # Check if all required columns exist and have data
+        if (route1_arrivals_col in row and route1_departures_col in row and
+            route2_arrivals_col in row and route2_departures_col in row and
+            not pd.isna(row[route1_arrivals_col]) and not pd.isna(row[route1_departures_col]) and
+            not pd.isna(row[route2_arrivals_col]) and not pd.isna(row[route2_departures_col])):
+            
+            overlap_count, overlaps = find_interval_overlaps(
+                row[route1_arrivals_col], row[route1_departures_col],
+                row[route2_arrivals_col], row[route2_departures_col]
+            )
+            
+            total_overlap_count += overlap_count
+            
+            if overlap_count > 0:
+                any_overlap = True
+    
+    # Calculate total buses based on overlap logic
+    if any_overlap:
+        # SUM of all buses if ANY overlaps exist
+        total_buses = sum(route_buses.values())
+    else:
+        # MAX of all buses if NO overlaps
+        total_buses = max(route_buses.values()) if route_buses else 0
+
+    # Calculate total buses based on overlap logic
+    if any_overlap:
+        total_buses = sum(route_buses.values())
+        calculation_logic = f"SUM({'+'.join([str(bus) for bus in route_buses.values()])})"
+    else:
+        total_buses = max(route_buses.values()) if route_buses else 0
+        calculation_logic = f"MAX({','.join([str(bus) for bus in route_buses.values()])})"
+
+
+    return {
+        'total_overlap_count': total_overlap_count,
+        'any_overlap': any_overlap,
+        'route_buses': route_buses,
+        'total_buses': total_buses,
+        'routes_involved': routes_involved,
+        'calculation_logic': calculation_logic
+    }
+
+
+def calculate_buses_per_group_all_stops(row, routes):
+    """
+    Calculate buses per group for ALL stops in all routes
+    EXCLUDING first and last stops (747 and 748)
+    Returns dictionary with bus requirements for each stop
+    """
+    stop_buses = {}
+    
+    # Get all unique stops from all routes (EXCLUDE 747 and 748)
+    all_stops = set()
+    for route_info in routes.values():
+        # Exclude first and last stops
+        intermediate_stops = route_info['stops'][1:-1]  # Remove first and last
+        all_stops.update(intermediate_stops)
+    
+    # Initialize bus counts for all stops
+    for stop in all_stops:
+        stop_buses[stop] = 0
+    
+    # For each route, add its buses to each intermediate stop it serves
+    for route_num, route_info in routes.items():
+        buses_col = f"Route_{route_num} Buses/Group"
+        if buses_col in row and not pd.isna(row[buses_col]):
+            buses = row[buses_col]
+            # Add buses to every INTERMEDIATE stop in this route (exclude first and last)
+            intermediate_stops = route_info['stops'][1:-1]
+            for stop in intermediate_stops:
+                stop_buses[stop] += buses
+    
+    return stop_buses
+
+def add_capacity_check_columns(bus_calculations_df):
+    """
+    Add capacity check columns to the Bus_Calculations dataframe
+    Compare required buses per group with available capacity for each stop
+    """
+    # Available buses per stop
+    available_buses = {
+        3972: 70, 
+        3970: 40,  
+        3968: 43  
+    }
+    
+    # Add capacity check columns for each stop
+    for stop_id, available in available_buses.items():
+        capacity_col = f"Capacity_Check_{stop_id}"
+        bus_col = f"Stop_{stop_id}_Buses_Per_Group"
+        
+        if bus_col in bus_calculations_df.columns:
+            # Add capacity check column
+            bus_calculations_df[capacity_col] = bus_calculations_df[bus_col].apply(
+                lambda req: "YES" if req <= available else "NO"
+            )
+    
+    # Add Overall_Applicable column (YES only if ALL capacity checks are YES)
+    capacity_columns = [f"Capacity_Check_{stop_id}" for stop_id in available_buses.keys() 
+                       if f"Capacity_Check_{stop_id}" in bus_calculations_df.columns]
+    
+    if capacity_columns:
+        bus_calculations_df['Overall_Applicable'] = bus_calculations_df[capacity_columns].apply(
+            lambda row: "YES" if all(val == "YES" for val in row) else "NO", axis=1
+        )
+    else:
+        bus_calculations_df['Overall_Applicable'] = "NO"
+    
+    # Add Capacity_Details column with detailed information
+    def create_capacity_details(row):
+        details = []
+        for stop_id, available in available_buses.items():
+            bus_col = f"Stop_{stop_id}_Buses_Per_Group"
+            if bus_col in row and not pd.isna(row[bus_col]):
+                req = row[bus_col]
+                check = "YES" if req <= available else "NO"
+                details.append(f"Stop_{stop_id}: Req={req}, Avail={available} ({check})")
+        return "; ".join(details)
+    
+    bus_calculations_df['Capacity_Details'] = bus_calculations_df.apply(create_capacity_details, axis=1)
+    
+    return bus_calculations_df
+def has_common_stops_in_file(trial_file_path):
+    """
+    Check if a trial file has any common stops
+    """
+    try:
+        trial_df = pd.read_excel(trial_file_path)
+        
+        for idx, row in trial_df.iterrows():
+            if 'Route_Details' not in row:
+                continue
+                
+            route_details = row['Route_Details']
+            routes = parse_route_details(route_details)
+            
+            common_stops_info = find_common_stops_any_combination(routes)
+            
+            if common_stops_info:
+                return True  # File has common stops
+        
+        return False  # File has no common stops
+        
+    except Exception as e:
+        print(f"✗ Error checking common stops in {trial_file_path}: {str(e)}")
+        return False
+
+def process_trial_file(trial_file_path, travel_times_df, output_folder_with_common, output_folder_without_common):
+    """
+    Process a single trial file and add arrival times columns with dwell times
+    Returns the output dataframe and a boolean indicating if file has common stops
+    """
+    try:
+        print(f"Processing: {trial_file_path}")
+        
+        trial_df = pd.read_excel(trial_file_path)
+        
+        output_df = trial_df.copy()
+        bus_calculations_df = pd.DataFrame()  # New sheet for bus calculations
+        file_has_common_stops = False
+
+        # Initialize counter for each trial file
+        trial_counter = 1
+        for idx, row in trial_df.iterrows():
+            if 'Route_Details' not in row:
+                continue
+                
+            route_details = row['Route_Details']
+            routes = parse_route_details(route_details)
+            
+            common_stops_info = find_common_stops_any_combination(routes)
+            
+            if not common_stops_info:
+                output_df.at[idx, 'Common_Stops_Info'] = 'No common stops'
+                # Still calculate buses for all INTERMEDIATE stops
+                all_stop_buses = calculate_buses_per_group_all_stops(row, routes)
+ 
+                # Add to bus calculations sheet
+                trial_name = row['Trial_Name'] if 'Trial_Name' in row and not pd.isna(row['Trial_Name']) else f"Trial_{idx+1}"
+                bus_row = {'Trial_Row': f"{trial_name}_{trial_counter}"}
+                trial_counter += 1
+                for stop, buses in all_stop_buses.items():
+                    bus_row[f'Stop_{stop}_Buses_Per_Group'] = buses
+                bus_calculations_df = pd.concat([bus_calculations_df, pd.DataFrame([bus_row])], ignore_index=True)
+                continue
+            else:
+                file_has_common_stops = True
+                common_stops_str = '; '.join([
+                    f"{stop}[{', '.join([f'Route {r}' for r in routes])}]" 
+                    for stop, routes in common_stops_info.items()
+                ])
+                output_df.at[idx, 'Common_Stops_Info'] = common_stops_str
+           
+            # Process each common stop
+            common_stop_buses = {}
+            for stop, routes_involved in common_stops_info.items():
+                # Only process if it's NOT first or last stop (747 or 748)
+                if stop == 747 or stop == 748:
+                    continue
+                    
+                routes_str = ', '.join([f'Route_{r}' for r in routes_involved])
+                output_df.at[idx, f'Common_Stop_{stop}_Routes'] = routes_str
+        
+                # Calculate arrival and departure times for each route
+                for route_num in routes_involved:
+                    headway_col = f"Route_{route_num} Headway (min)"
+                    groups_col = f"Route_{route_num} No of Groups per Hour"
+                    
+                    if (headway_col in row and not pd.isna(row[headway_col]) and
+                        groups_col in row and not pd.isna(row[groups_col])):
+                        
+                        headway = row[headway_col]
+                        groups_per_hour = int(row[groups_col])
+                        
+                        travel_time, stops_before = calculate_travel_time_to_stop_with_dwell(
+                            routes[route_num]['stops'], stop, travel_times_df
+                        )
+                        
+                        if travel_time is not None:
+                            arrival_times = calculate_arrival_times(
+                                headway, travel_time, groups_per_hour
+                            )
+                            # Add column with arrival times
+                            arrival_column_name = f"Route_{route_num}_Stop_{stop}_Arrivals"
+                            output_df.at[idx, arrival_column_name] = str(arrival_times)
+                            
+                            # Add column with departure times (arrival + 3 minutes)
+                            departure_times = calculate_departure_times(arrival_times)
+                            departure_column_name = f"Route_{route_num}_Stop_{stop}_Departures"
+                            output_df.at[idx, departure_column_name] = str(departure_times)
+                            
+                            # Add information about travel time calculation
+                            info_column = f"Route_{route_num}_Stop_{stop}_Info"
+                            first_stop = routes[route_num]['stops'][0]
+                            output_df.at[idx, info_column] = f"Travel time: {travel_time:.2f} min ({stops_before} stops × 3 min dwell, excluding first stop {first_stop})"
+                
+                # Analyze overlaps between ALL routes at this common stop
+                overlap_results = analyze_all_routes_overlaps(output_df.loc[idx], stop, routes_involved)
+                
+                # Add SINGLE column with total bus calculation
+                output_df.at[idx, f'Common_Stop_{stop}_Total_Overlap_Count'] = overlap_results['total_overlap_count']
+                output_df.at[idx, f'Common_Stop_{stop}_Any_Overlap'] = overlap_results['any_overlap']
+                output_df.at[idx, f'Common_Stop_{stop}_Total_Buses'] = overlap_results['total_buses']
+                # ADD THIS NEW COLUMN:
+                output_df.at[idx, f'Common_Stop_{stop}_Calculation_Logic'] = overlap_results['calculation_logic']
+                # Store common stop buses for the new sheet
+                common_stop_buses[stop] = overlap_results['total_buses']
+                
+                # Add individual bus counts for reference
+                for route_num, buses in overlap_results['route_buses'].items():
+                    output_df.at[idx, f'Route_{route_num}_Buses_Per_Group'] = buses
+            
+            # Calculate buses for ALL INTERMEDIATE stops (common + non-common)
+            all_stop_buses = calculate_buses_per_group_all_stops(row, routes)
+            
+            # Update common stops with the calculated overlap-based values
+            for stop, overlap_buses in common_stop_buses.items():
+                all_stop_buses[stop] = overlap_buses
+            
+            # Add to bus calculations sheet
+            trial_name = row['Trial_Name'] if 'Trial_Name' in row and not pd.isna(row['Trial_Name']) else f"Trial_{idx+1}"
+            bus_row = {'Trial_Row': f"{trial_name}_{trial_counter}"}
+            trial_counter += 1
+            for stop, buses in all_stop_buses.items():
+                bus_row[f'Stop_{stop}_Buses_Per_Group'] = buses
+            bus_calculations_df = pd.concat([bus_calculations_df, pd.DataFrame([bus_row])], ignore_index=True)
+
+
+        bus_calculations_df = add_capacity_check_columns(bus_calculations_df)
+
+        if file_has_common_stops:
+            output_folder = output_folder_with_common
+            folder_type = "Trials_WITH_Common_Stops"
+        else:
+            output_folder = output_folder_without_common
+            folder_type = "Trials_WITHOUT_Common_Stops"
+
+        output_filename = f"processed_{os.path.basename(trial_file_path)}"
+        output_filepath = os.path.join(output_folder, output_filename)  
+
+        with pd.ExcelWriter(output_filepath, engine='openpyxl') as writer:
+            output_df.to_excel(writer, sheet_name='Detailed_Analysis', index=False)
+            bus_calculations_df.to_excel(writer, sheet_name='Bus_Calculations', index=False)
+        
+        print(f"✓ Completed: {output_filename} → {folder_type}")
+        return output_df, file_has_common_stops
+        
+    except Exception as e:
+        print(f"✗ Error processing {trial_file_path}: {str(e)}")
+        traceback.print_exc()
+        return None, False
+
+def main():
+    input_folder = r"C:\Users\m.raffat\Documents\Mahawer\EL-Rahma Per Direction\Trials\Trials_Original_From_Haram\Uniform_Distribution"
+    base_output_folder = r"C:\Users\m.raffat\Documents\Mahawer\EL-Rahma Per Direction\Common & NonCommon Arrivals & Departures"
+ 
+    # Create two separate output folders
+    output_folder_with_common = os.path.join(base_output_folder, "Trials_WITH_Common_Stops")
+    output_folder_without_common = os.path.join(base_output_folder, "Trials_WITHOUT_Common_Stops")
+    
+    # Create output directories
+    os.makedirs(output_folder_with_common, exist_ok=True)
+    os.makedirs(output_folder_without_common, exist_ok=True)
+    
+    travel_times_df = load_travel_times()
+    print("✓ Travel times data loaded")
+    
+    # Get all Excel files in input folder
+    trial_files = glob.glob(os.path.join(input_folder, "*.xlsx"))
+    
+    if not trial_files:
+        print(f"✗ No Excel files found in {input_folder}")
+        return
+    
+    print(f"✓ Found {len(trial_files)} trial files to process")
+    
+    # Process each trial file and count statistics
+    successful_processing = 0
+    files_with_common_stops = 0
+    files_without_common_stops = 0
+    
+    for trial_file in trial_files:
+        result, has_common_stops = process_trial_file(
+            trial_file, 
+            travel_times_df, 
+            output_folder_with_common, 
+            output_folder_without_common
+        )
+        
+        if result is not None:
+            successful_processing += 1
+            if has_common_stops:
+                files_with_common_stops += 1
+            else:
+                files_without_common_stops += 1
+    
+    print(f"\n🎉 Processing complete!")
+    print(f"✓ Successfully processed: {successful_processing}/{len(trial_files)} files")
+    print(f"✓ Files WITH common stops: {files_with_common_stops}")
+    print(f"✓ Files WITHOUT common stops: {files_without_common_stops}")
+    print(f"✓ Output location - WITH common stops: {output_folder_with_common}")
+    print(f"✓ Output location - WITHOUT common stops: {output_folder_without_common}")
+
+
+# Test the updated bus calculations with capacity checks
+def test_bus_calculations():
+    """
+    Test the bus calculations for INTERMEDIATE stops only with capacity checks
+    """
+    print("TESTING BUS CALCULATIONS WITH CAPACITY CHECKS:")
+    
+    # Example scenario
+    print("Example Route: 747 → 3972 → 3970 → 3968 → 748")
+    print("Common Stop: 3970 (Routes 2 & 3 share this stop)")
+    print("\nBUS CALCULATIONS SHEET COLUMNS (INTERMEDIATE STOPS ONLY):")
+    print("Trial_Row | Stop_3972_Buses_Per_Group | Stop_3970_Buses_Per_Group | Stop_3968_Buses_Per_Group")
+    print("Capacity_Check_3972 | Capacity_Check_3970 | Capacity_Check_3968 | Overall_Applicable | Capacity_Details")
+    print("\nEXAMPLE VALUES:")
+    print("Trial_Row: 0")
+    print("Stop_3972_Buses_Per_Group: 15")
+    print("Stop_3970_Buses_Per_Group: 15") 
+    print("Stop_3968_Buses_Per_Group: 15")
+    print("Capacity_Check_3972: YES (15 ≤ 70)")
+    print("Capacity_Check_3970: YES (15 ≤ 40)")
+    print("Capacity_Check_3968: YES (15 ≤ 43)")
+    print("Overall_Applicable: YES (All checks are YES)")
+    print("Capacity_Details: Stop_3972: Req=15, Avail=70 (YES); Stop_3970: Req=15, Avail=40 (YES); Stop_3968: Req=15, Avail=43 (YES)")
+    print("\nEXCLUDED STOPS: 747, 748 (first and last stops)")
+
+if __name__ == "__main__":
+    test_bus_calculations()
+    print("\n" + "="*50 + "\n")
+    main() 
